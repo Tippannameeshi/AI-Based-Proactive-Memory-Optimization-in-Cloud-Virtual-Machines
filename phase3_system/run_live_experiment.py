@@ -23,6 +23,8 @@ from .workload_generator import (
     host_available_memory_mib,
     launch_workload,
     stop_workload,
+    set_workload_active,
+    set_workload_phase,
     validate_workload_request,
 )
 
@@ -136,7 +138,11 @@ def run_experiment(vm_names: list[str], profile: str, duration: float,
         raise ValueError("VM names must not contain duplicates")
     workloads: list[GuestWorkload] = []
     writer: TelemetryCsvWriter | None = None
+    marked_vms: list[str] = []
     try:
+        for vm_name in vm_names:
+            set_workload_phase(vm_name, "baseline", profile, memory_mib)
+            marked_vms.append(vm_name)
         with LiveTelemetryCollector(vm_names, uri=uri) as collector:
             guest_available = {}
             for vm_name in vm_names:
@@ -165,6 +171,10 @@ def run_experiment(vm_names: list[str], profile: str, duration: float,
                         host_available_memory_mib(), refreshed_guest_available,
                     )
                     for vm_name in vm_names:
+                        set_workload_phase(
+                            vm_name, "workload", profile, memory_mib
+                        )
+                    for vm_name in vm_names:
                         workloads.append(launch_workload(
                             collector, vm_name, profile, duration, memory_mib
                         ))
@@ -176,11 +186,17 @@ def run_experiment(vm_names: list[str], profile: str, duration: float,
                 finally:
                     _stop_all_workloads(collector, workloads)
             else:
+                for vm_name in vm_names:
+                    set_workload_phase(
+                        vm_name, "workload", profile, memory_mib
+                    )
                 _collect_phase(
                     collector, writer, vm_names, "workload", profile,
                     duration, interval, experiment_id, active=False,
                     delay_first_sample=True,
                 )
+            for vm_name in vm_names:
+                set_workload_phase(vm_name, "recovery", profile, 0)
             print("Collecting recovery.")
             _collect_phase(
                 collector, writer, vm_names, "recovery", profile,
@@ -188,6 +204,8 @@ def run_experiment(vm_names: list[str], profile: str, duration: float,
                 delay_first_sample=True,
             )
     finally:
+        for vm_name in marked_vms:
+            set_workload_active(vm_name, False)
         if writer is not None:
             writer.close()
     print(f"Appended telemetry to {output}")

@@ -73,37 +73,40 @@ print()
 # Guest memory via QEMU Guest Agent
 # ============================================================
 
-def get_guest_memory_used_mib(domain):
+def get_guest_memory_stats(domain, timeout_seconds=3.0):
     command = {
         "execute": "guest-exec",
         "arguments": {
             "path": "/bin/sh",
             "arg": [
                 "-c",
-                "awk '/^MemTotal:|^MemAvailable:/ {print}' /proc/meminfo"
+                "awk '/^MemTotal:|^MemAvailable:|^SwapTotal:|^SwapFree:/ {print}' /proc/meminfo"
             ],
             "capture-output": True,
         },
     }
 
-    result = subprocess.run(
-        [
-            "virsh",
-            "-c",
-            LIBVIRT_URI,
-            "qemu-agent-command",
-            domain.name(),
-            json.dumps(command),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        result = subprocess.run(
+            [
+                "virsh",
+                "-c",
+                LIBVIRT_URI,
+                "qemu-agent-command",
+                domain.name(),
+                json.dumps(command),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=max(0.1, deadline - time.monotonic()),
+        )
+        pid = json.loads(result.stdout)["return"]["pid"]
+    except (subprocess.SubprocessError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Could not start guest memory telemetry: {exc}") from exc
 
-    response = json.loads(result.stdout)
-    pid = response["return"]["pid"]
-
-    while True:
+    while time.monotonic() < deadline:
         status_command = {
             "execute": "guest-exec-status",
             "arguments": {
@@ -123,9 +126,13 @@ def get_guest_memory_used_mib(domain):
             capture_output=True,
             text=True,
             check=True,
+            timeout=max(0.1, min(1.0, deadline - time.monotonic())),
         )
 
-        status = json.loads(status_result.stdout)["return"]
+        try:
+            status = json.loads(status_result.stdout)["return"]
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Could not parse guest memory status: {exc}") from exc
 
         if status.get("exited"):
             if status.get("exitcode") != 0:
@@ -137,26 +144,48 @@ def get_guest_memory_used_mib(domain):
             encoded = status.get("out-data", "")
             output = base64.b64decode(encoded).decode("utf-8")
 
-            mem_total_kb = None
-            mem_available_kb = None
+            values = {}
 
             for line in output.splitlines():
                 parts = line.split()
+                if len(parts) >= 2 and parts[0] in {
+                    "MemTotal:", "MemAvailable:", "SwapTotal:", "SwapFree:"
+                }:
+                    values[parts[0][:-1]] = float(parts[1]) / 1024.0
 
-                if len(parts) >= 2 and parts[0] == "MemTotal:":
-                    mem_total_kb = float(parts[1])
-
-                elif len(parts) >= 2 and parts[0] == "MemAvailable:":
-                    mem_available_kb = float(parts[1])
-
-            if mem_total_kb is None or mem_available_kb is None:
+            required = {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}
+            if not required.issubset(values):
                 raise RuntimeError(
-                    f"Could not parse MemTotal/MemAvailable: {output!r}"
+                    f"Could not parse guest memory and swap telemetry: {output!r}"
                 )
+            total = values["MemTotal"]
+            available = values["MemAvailable"]
+            swap_total = values["SwapTotal"]
+            swap_free = values["SwapFree"]
+            if (
+                not all(np.isfinite(value) for value in values.values())
+                or total <= 0
+                or not 0 <= available <= total
+                or swap_total < 0
+                or not 0 <= swap_free <= swap_total
+            ):
+                raise RuntimeError("Guest memory or swap telemetry is outside valid bounds")
 
-            return (mem_total_kb - mem_available_kb) / 1024.0
+            return {
+                "total_mib": total,
+                "available_mib": available,
+                "used_mib": total - available,
+                "swap_total_mib": swap_total,
+                "swap_used_mib": swap_total - swap_free,
+            }
 
         time.sleep(0.05)
+
+    raise RuntimeError("Guest memory telemetry timed out")
+
+
+def get_guest_memory_used_mib(domain):
+    return get_guest_memory_stats(domain)["used_mib"]
 
 
 # ============================================================

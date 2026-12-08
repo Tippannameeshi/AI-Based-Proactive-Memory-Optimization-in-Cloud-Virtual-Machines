@@ -32,3 +32,19 @@ logs/
 # OS
 Thumbs.db
 .DS_Store
+
+# Local duplicate project
+/phase3_system (2)/
+
+# Temporary runtime files
+*.lock
+
+# Local screen recordings
+*.webm
+
+# Reproducible experimental evidence
+!/phase3_system/data/experiment_*.csv
+
+# Required deployed LSTM scalers
+!/phase3_system/artifacts/feature_scaler.pkl
+!/phase3_system/artifacts/target_scaler.pkl

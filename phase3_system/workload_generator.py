@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import json
+import math
+import os
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .live_telemetry_collector import LiveTelemetryCollector, TelemetryError
 
@@ -12,6 +19,8 @@ MAX_MEMORY_MIB_PER_VM = 512
 MAX_TOTAL_MEMORY_MIB = 768
 MIN_HOST_AVAILABLE_RESERVE_MIB = 2048
 MIN_GUEST_AVAILABLE_RESERVE_MIB = 1024
+WORKLOAD_STATE_DIR = Path(__file__).resolve().parent / "data" / ".workload_state"
+ACTUATION_LOCK_PATH = Path(tempfile.gettempdir()) / "phase3-memory-actuation.lock"
 
 _WORKER = r'''
 import gc
@@ -71,15 +80,148 @@ class GuestWorkload:
     profile: str
 
 
+def _validate_workload_vm(vm_name: str) -> None:
+    if vm_name not in {"testvm1", "testvm2", "testvm3"}:
+        raise ValueError(f"Unsupported VM name for workload state: {vm_name}")
+
+
+def _workload_state_marker(vm_name: str) -> Path:
+    _validate_workload_vm(vm_name)
+    return WORKLOAD_STATE_DIR / f"{vm_name}.pid"
+
+
+@contextlib.contextmanager
+def _actuation_lock():
+    ACTUATION_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with ACTUATION_LOCK_PATH.open("a", encoding="ascii") as lock_stream:
+        fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+
+
+def set_workload_phase(
+    vm_name: str,
+    phase: str,
+    profile: str,
+    requested_memory_mib: int,
+) -> None:
+    if phase not in {"baseline", "workload", "recovery"}:
+        raise ValueError(f"Unsupported workload phase: {phase}")
+    if type(requested_memory_mib) is not int or requested_memory_mib < 0:
+        raise ValueError("requested workload memory must be a non-negative integer")
+    marker = _workload_state_marker(vm_name)
+    memory_reserve_mib = (
+        min(requested_memory_mib, MAX_MEMORY_MIB_PER_VM)
+        if phase in {"baseline", "workload"} and profile != "idle"
+        else 0
+    )
+    state = {
+        "pid": os.getpid(),
+        "phase": phase,
+        "profile": profile,
+        "active": phase == "workload" and profile != "idle",
+        "requested_memory_mib": requested_memory_mib,
+        "memory_reserve_mib": memory_reserve_mib,
+    }
+    WORKLOAD_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_marker = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
+    with _actuation_lock():
+        temporary_marker.write_text(json.dumps(state), encoding="utf-8")
+        temporary_marker.replace(marker)
+
+
+def set_workload_active(vm_name: str, active: bool) -> None:
+    marker = _workload_state_marker(vm_name)
+    if active:
+        set_workload_phase(
+            vm_name, "workload", "unknown", MAX_MEMORY_MIB_PER_VM
+        )
+    else:
+        with _actuation_lock():
+            marker.unlink(missing_ok=True)
+
+
+def get_workload_state(vm_name: str) -> dict | None:
+    marker = _workload_state_marker(vm_name)
+    unknown_state = {
+        "phase": "unknown",
+        "profile": "unknown",
+        "active": True,
+        "requested_memory_mib": MAX_MEMORY_MIB_PER_VM,
+        "memory_reserve_mib": MAX_MEMORY_MIB_PER_VM,
+    }
+    try:
+        raw_state = marker.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return unknown_state
+    try:
+        state = json.loads(raw_state)
+    except json.JSONDecodeError:
+        try:
+            state = {
+                "pid": int(raw_state),
+                "phase": "workload",
+                "profile": "unknown",
+                "active": True,
+                "requested_memory_mib": MAX_MEMORY_MIB_PER_VM,
+                "memory_reserve_mib": MAX_MEMORY_MIB_PER_VM,
+            }
+        except ValueError:
+            return unknown_state
+    if not isinstance(state, dict):
+        try:
+            legacy_pid = int(raw_state)
+        except ValueError:
+            return unknown_state
+        state = {
+            "pid": legacy_pid,
+            "phase": "workload",
+            "profile": "unknown",
+            "active": True,
+            "requested_memory_mib": MAX_MEMORY_MIB_PER_VM,
+            "memory_reserve_mib": MAX_MEMORY_MIB_PER_VM,
+        }
+    try:
+        pid = int(state["pid"])
+    except (KeyError, TypeError, ValueError):
+        return unknown_state
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    try:
+        reserve_mib = int(state.get("memory_reserve_mib", MAX_MEMORY_MIB_PER_VM))
+    except (TypeError, ValueError):
+        reserve_mib = MAX_MEMORY_MIB_PER_VM
+    state["memory_reserve_mib"] = min(
+        MAX_MEMORY_MIB_PER_VM, max(0, reserve_mib)
+    )
+    state["active"] = bool(state.get("active", True))
+    state["phase"] = str(state.get("phase", "workload"))
+    state["profile"] = str(state.get("profile", "unknown"))
+    return state
+
+
+def workload_is_active(vm_name: str) -> bool:
+    state = get_workload_state(vm_name)
+    return bool(state and state["active"])
+
+
 def validate_workload_request(vm_names: list[str], profile: str, duration: float,
                               memory_mib: int, host_available_mib: float,
                               guest_available_mib: dict[str, float]) -> None:
     valid_profiles = {"idle", "memory_burst", "memory_ramp", "cpu_burst", "mixed"}
     if profile not in valid_profiles:
         raise ValueError(f"Unsupported workload profile: {profile}")
-    if duration <= 0:
-        raise ValueError("Workload duration must be greater than zero")
-    if memory_mib < 0 or memory_mib > MAX_MEMORY_MIB_PER_VM:
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Workload duration must be a finite value greater than zero")
+    if type(memory_mib) is not int or memory_mib < 0 or memory_mib > MAX_MEMORY_MIB_PER_VM:
         raise ValueError(
             f"memory-mib must be between 0 and {MAX_MEMORY_MIB_PER_VM}"
         )
@@ -96,18 +238,25 @@ def validate_workload_request(vm_names: list[str], profile: str, duration: float
             f"Selected VMs would request {total_requested} MiB; "
             f"aggregate cap is {MAX_TOTAL_MEMORY_MIB} MiB"
         )
-    if (total_requested
-            and host_available_mib - total_requested < MIN_HOST_AVAILABLE_RESERVE_MIB):
-        raise ValueError(
-            "Host MemAvailable is insufficient to preserve the 2 GiB safety reserve"
-        )
+    if total_requested:
+        if not math.isfinite(host_available_mib) or host_available_mib < 0:
+            raise ValueError("Host MemAvailable must be a finite non-negative value")
+        if host_available_mib - total_requested < MIN_HOST_AVAILABLE_RESERVE_MIB:
+            raise ValueError(
+                "Host MemAvailable is insufficient to preserve the 2 GiB safety reserve"
+            )
     if per_vm_memory:
         for vm_name in vm_names:
             available = guest_available_mib.get(vm_name)
-            if (available is None
-                    or available - per_vm_memory < MIN_GUEST_AVAILABLE_RESERVE_MIB):
+            if (
+                available is None
+                or not math.isfinite(available)
+                or available < 0
+                or available - per_vm_memory < MIN_GUEST_AVAILABLE_RESERVE_MIB
+            ):
                 raise ValueError(
-                    f"{vm_name} cannot preserve the 1 GiB guest MemAvailable reserve"
+                    f"{vm_name} cannot preserve the 1 GiB guest MemAvailable reserve "
+                    "with a finite non-negative measurement"
                 )
 
 
@@ -115,9 +264,9 @@ def launch_workload(collector: LiveTelemetryCollector, vm_name: str, profile: st
                     duration: float, memory_mib: int) -> GuestWorkload:
     if profile not in {"memory_burst", "memory_ramp", "cpu_burst", "mixed"}:
         raise ValueError(f"Unsupported guest workload profile: {profile}")
-    if duration <= 0:
-        raise ValueError("Workload duration must be greater than zero")
-    if memory_mib < 0 or memory_mib > MAX_MEMORY_MIB_PER_VM:
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Workload duration must be a finite value greater than zero")
+    if type(memory_mib) is not int or memory_mib < 0 or memory_mib > MAX_MEMORY_MIB_PER_VM:
         raise ValueError(
             f"memory-mib must be between 0 and {MAX_MEMORY_MIB_PER_VM}"
         )
@@ -154,22 +303,37 @@ def stop_workload(collector: LiveTelemetryCollector, workload: GuestWorkload,
                 f"unexpectedly with code {status.get('exitcode')}"
             )
         return
-    code, _stdout, stderr = collector.guest_exec(
-        workload.vm_name, "/bin/kill", ["-TERM", str(workload.pid)],
-        timeout_seconds=timeout_seconds,
-    )
-    if code not in (0, 1):
-        raise TelemetryError(
-            f"{workload.vm_name}: could not stop workload PID {workload.pid}: "
-            f"{stderr.strip()}"
-        )
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        if collector.guest_process_status(workload.vm_name, workload.pid).get("exited"):
-            return
-        time.sleep(0.05)
+    signal_errors = []
+    for signal_name in ("TERM", "KILL"):
+        try:
+            code, _stdout, stderr = collector.guest_exec(
+                workload.vm_name,
+                "/bin/kill",
+                [f"-{signal_name}", str(workload.pid)],
+                timeout_seconds=timeout_seconds,
+            )
+            if code not in (0, 1):
+                signal_errors.append(
+                    f"SIG{signal_name} failed with exit code {code}: {stderr.strip()}"
+                )
+        except Exception as exc:
+            signal_errors.append(f"SIG{signal_name} failed: {exc}")
+
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                if collector.guest_process_status(
+                    workload.vm_name, workload.pid
+                ).get("exited"):
+                    return
+            except TelemetryError as exc:
+                signal_errors.append(f"could not verify process exit: {exc}")
+            time.sleep(0.05)
+
     raise TelemetryError(
-        f"{workload.vm_name}: workload PID {workload.pid} did not exit after SIGTERM"
+        f"{workload.vm_name}: workload PID {workload.pid} did not exit after "
+        f"SIGTERM and SIGKILL"
+        + (f" ({'; '.join(signal_errors)})" if signal_errors else "")
     )
 
 
@@ -179,7 +343,17 @@ def host_available_memory_mib(path: str = "/proc/meminfo") -> float:
     for line in Path(path).read_text(encoding="ascii").splitlines():
         if line.startswith("MemAvailable:"):
             try:
-                return float(line.split()[1]) / 1024.0
+                available_mib = float(line.split()[1]) / 1024.0
             except (IndexError, ValueError) as exc:
                 raise TelemetryError("Could not parse host MemAvailable") from exc
+            if not math.isfinite(available_mib) or available_mib < 0:
+                raise TelemetryError("Host MemAvailable is invalid")
+            return available_mib
     raise TelemetryError("Host /proc/meminfo does not contain MemAvailable")
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        "workload_generator is a helper module; use "
+        "phase3_system.run_live_experiment to run a workload."
+    )

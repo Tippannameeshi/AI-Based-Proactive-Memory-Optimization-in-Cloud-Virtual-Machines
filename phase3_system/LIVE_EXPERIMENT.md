@@ -12,8 +12,11 @@ and plots.
 For non-idle profiles, the runner launches a bounded guest process through
 QEMU Guest Agent, collects during the workload, sends SIGTERM and verifies
 process exit, then collects the recovery phase. It does not load the existing
-model, alter a VM's memory target, or start/stop a VM. The existing Phase 3
-controller, actuator, decision engine, and model artifacts are not used.
+model, alter a VM's memory target, or start/stop a VM. It publishes temporary
+per-VM phase markers for baseline, workload, idle, and recovery phases. The
+independent controller may make prediction-driven increases during active
+workloads, but blocks decreases until they finish. The runner does not invoke
+the controller, actuator, decision engine, or model.
 
 ## Requirements and safety
 
@@ -29,11 +32,27 @@ controller, actuator, decision engine, and model artifacts are not used.
   `MemAvailable` per selected guest. These are guardrails, not a guarantee against
   unrelated host/guest workloads consuming memory concurrently. Headroom is
   checked before baseline collection, immediately before the workload phase,
-  and before each direct single-VM workload launch.
+  and immediately before each guest worker launch.
+- The bidirectional memory controller preserves at least the 1 GiB guest
+  reserve plus the requested workload memory while an experiment is scheduled
+  in baseline. It can expand before a forecasted reserve violation, using
+  validated guest `MemAvailable` and predicted memory growth. During an active
+  workload, the workload's already-consumed memory is not counted again as a
+  reservation; safety-checked increases remain allowed and decreases remain
+  blocked. A reserve violation already present in fresh telemetry is logged as
+  reactive rather than forecast-driven. During idle or recovery it retains the
+  1 GiB guest reserve without reserving unused workload capacity. The runner
+  itself continues to validate the 1 GiB guest reserve after the requested
+  workload before launch and caps the workload at 512 MiB per VM. Phase
+  updates share the controller's actuation lock, preventing workload
+  scheduling from racing a memory adjustment; stale markers are ignored after
+  the runner exits.
 - `memory_burst`, `memory_ramp`, and `mixed` allocate resident memory in touched
   16 MiB chunks. CPU work is one guest process and is not pinned to a host core.
-  Every launched process is sent SIGTERM after the workload phase, including on
-  runner errors/interrupts. Start with one VM and a small allocation.
+  Every launched process is sent SIGTERM and then SIGKILL if needed, with QGA
+  exit-status verification after each signal. Cleanup failures are reported
+  rather than treated as success, including on runner errors/interrupts. Start
+  with one VM and a small allocation.
 - Sampling is requested every 5 seconds by default. Collection takes time, so
   actual elapsed intervals are recorded and used for rates; do not assume exactly
   five seconds. First-sample rates and CPU utilization are blank because no prior
@@ -139,6 +158,11 @@ The CSV columns, in order, are:
 
 All non-idle worker processes end after the configured duration; the runner also
 checks and terminates any process still running before entering recovery.
+
+`workload_generator` is a helper module, not a standalone CLI. Use
+`run_live_experiment` for bounded workload runs; it validates host and guest
+reserves before launching any guest process. A non-idle profile launches a
+real workload and is not a validation-only or dry-run command.
 
 ## Validate and plot
 

@@ -7,8 +7,12 @@ Prediction -> Decision -> Safe memory actuation
 import time
 import libvirt
 
-import config
-from decision_engine import ACTION_INCREASE, ACTION_DECREASE, ACTION_NONE
+
+MIN_MEMORY_KIB = 512 * 1024
+MAX_MEMORY_KIB = 4096 * 1024
+ALLOCATION_STEP_KIB = 64 * 1024
+ACTUATION_CONVERGENCE_TIMEOUT_SECONDS = 5.0
+ACTUATION_CONVERGENCE_POLL_SECONDS = 0.1
 
 
 class Actuator:
@@ -29,22 +33,30 @@ class Actuator:
             (success, new_memory_kib, message)
         """
 
-        # ----------------------------------------
-        # NO ACTION
-        # ----------------------------------------
-        if action == ACTION_NONE or delta_kib == 0:
+        if type(current_memory_kib) is not int or type(delta_kib) is not int:
+            return False, current_memory_kib, "memory allocation and delta must be integers"
+        if action not in {"increase", "decrease", "none"}:
+            return False, current_memory_kib, f"unsupported action: {action}"
+        if action == "none":
+            if delta_kib != 0:
+                return False, current_memory_kib, "no-op action requires a zero memory delta"
             return True, current_memory_kib, "no-op"
+        if delta_kib == 0:
+            return False, current_memory_kib, "memory-changing action requires a non-zero delta"
+        if (
+            action == "increase" and delta_kib <= 0
+            or action == "decrease" and delta_kib >= 0
+        ):
+            return False, current_memory_kib, "action and memory delta have inconsistent signs"
+        if delta_kib % ALLOCATION_STEP_KIB:
+            return False, current_memory_kib, "memory delta is not aligned to 64 MiB"
 
         # ----------------------------------------
         # DOMAIN SAFETY CHECK
         # ----------------------------------------
         try:
             if not self.dom.isActive():
-                return (
-                    False,
-                    current_memory_kib,
-                    "domain is not running — cannot change memory"
-                )
+                return False, current_memory_kib, "domain is not running"
         except libvirt.libvirtError as e:
             return (
                 False,
@@ -60,21 +72,30 @@ class Actuator:
         # Get actual VM maximum memory from libvirt
         try:
             domain_info = self.dom.info()
-            vm_max_memory_kib = domain_info[1]
-        except libvirt.libvirtError:
-            vm_max_memory_kib = config.MAX_MEMORY_KIB
+        except libvirt.libvirtError as e:
+            return False, current_memory_kib, f"failed to read domain memory: {e}"
+        if len(domain_info) < 3:
+            return False, current_memory_kib, "libvirt returned incomplete domain information"
 
-        # Use the stricter ceiling
-        safe_max_memory = min(
-            config.MAX_MEMORY_KIB,
-            vm_max_memory_kib
-        )
+        actual_current_kib = domain_info[2]
+        vm_max_memory_kib = domain_info[1]
+        if actual_current_kib != current_memory_kib:
+            return (
+                False,
+                actual_current_kib,
+                "current allocation changed since the action was planned",
+            )
+        if not isinstance(vm_max_memory_kib, int) or vm_max_memory_kib <= 0:
+            return False, current_memory_kib, "libvirt returned an invalid domain maximum"
 
-        # Apply safety limits
-        new_target = max(
-            config.MIN_MEMORY_KIB,
-            min(safe_max_memory, requested_target)
-        )
+        safe_max_memory = min(MAX_MEMORY_KIB, vm_max_memory_kib)
+        if requested_target < MIN_MEMORY_KIB:
+            return False, current_memory_kib, "target is below the configured minimum"
+        if requested_target > safe_max_memory:
+            return False, current_memory_kib, "target exceeds the configured or domain maximum"
+        if requested_target % ALLOCATION_STEP_KIB:
+            return False, current_memory_kib, "target is not aligned to 64 MiB"
+        new_target = requested_target
 
         # ----------------------------------------
         # CHECK WHETHER TARGET ACTUALLY CHANGED
@@ -102,25 +123,40 @@ class Actuator:
         # ----------------------------------------
         try:
             self.dom.setMemory(new_target)
-
-            # Give libvirt a moment to process the request
-            time.sleep(0.5)
-
-            # Read back current balloon target
-            updated_info = self.dom.info()
-            actual_memory = updated_info[2]
-
-            return (
-                True,
-                actual_memory,
-                f"memory change requested: "
-                f"{current_memory_kib} KiB -> {new_target} KiB "
-                f"(reported current: {actual_memory} KiB)"
-            )
-
         except libvirt.libvirtError as e:
             return (
                 False,
                 current_memory_kib,
                 f"libvirt memory change failed: {e}"
             )
+
+        deadline = time.monotonic() + ACTUATION_CONVERGENCE_TIMEOUT_SECONDS
+        actual_memory = current_memory_kib
+        while True:
+            try:
+                updated_info = self.dom.info()
+            except libvirt.libvirtError as e:
+                return False, actual_memory, f"allocation readback failed: {e}"
+            if len(updated_info) < 3:
+                return (
+                    False,
+                    actual_memory,
+                    "libvirt returned incomplete allocation verification data",
+                )
+            actual_memory = updated_info[2]
+            if actual_memory == new_target:
+                return (
+                    True,
+                    actual_memory,
+                    f"memory change verified: "
+                    f"{current_memory_kib} KiB -> {new_target} KiB",
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return (
+                    False,
+                    actual_memory,
+                    f"allocation verification mismatch: requested "
+                    f"{new_target} KiB, observed {actual_memory} KiB",
+                )
+            time.sleep(min(ACTUATION_CONVERGENCE_POLL_SECONDS, remaining))

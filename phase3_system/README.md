@@ -1,209 +1,224 @@
-# Phase 3 — System Integration
-## AI-Based Proactive Memory Optimization in Cloud Virtual Machines
+# Phase 3: Proactive LSTM VM Memory Controller
 
-This folder contains a complete, runnable implementation of the system integration layer:
-your trained ensemble model (Phase 2) wired into a live KVM/libvirt environment via
-virtio-balloon, with a feedback loop and a benchmark harness for the reactive-vs-proactive
-comparison you'll need for Phase 4.
+Phase 3 connects the saved Keras LSTM to live guest telemetry and libvirt
+memory allocation. The controller defaults to dry-run and monitors `testvm1`
+unless another configured VM is selected. It does not require a web server.
 
-**Important:** this code must run on a Linux host with KVM/libvirt installed (a physical
-machine or a VM with nested virtualization enabled — e.g. a bare-metal cloud instance, or
-VirtualBox/VMware with nested virt turned on). It will NOT run in a sandboxed / restricted
-container, since it needs `/dev/kvm` and libvirt daemon access.
+## Verified inference and allocation path
 
----
+```text
+QEMU Guest Agent: guest /proc/meminfo + libvirt CPU-time deltas
+        ↓ approximately every 5 seconds
+6 × [guest_memory_used_mib, cpu_utilization_pct]
+        ↓ saved feature scaler, trained Keras LSTM, inverse target scaler
+one forecast for guest memory 2 samples ahead, in MiB
+        ↓ +250 MiB, round upward to 64 MiB, clamp to 512–4096 MiB
+prediction-driven increase / decrease / hold plan
+        ↓ default dry-run; explicit --live for actuation
+fresh allocation/max + guest pressure + host reserve + workload guards
+        ↓ existing Actuator and libvirt setMemory()
+convergence polling + independent allocation readback
+```
 
-## 1. Where to set this up
+The feature order, sequence length, horizon, model, scalers, and configured
+limits are validated before monitoring. Invalid or unavailable inference,
+telemetry, VM allocation, or safety-check data blocks actuation. An inactive
+VM is reported and never receives a memory request.
 
-Pick one of these, in order of ease:
+The controller supports default dry-run, explicit bidirectional `--live`, and
+the compatibility policy `--live --increase-only`. Decreases require three
+consecutive low forecasts, fresh guest memory/swap telemetry, a forecast and
+guest-usage floor, no excessive swap use, and enough remaining guest
+`MemAvailable` for the 1 GiB guest reserve plus the memory required by the
+active experiment's scheduled workload. The runner publishes baseline,
+workload, idle, and recovery phases under the actuation lock. Baseline reserves
+the requested workload size; active workloads block decreases but allow
+forecast-driven and reserve-driven increases; actual memory already consumed
+by an active workload is not added a second time as a reservation. Recovery
+and idle phases reserve no future workload memory. The runner still
+independently requires 1 GiB guest
+`MemAvailable` after the requested workload and caps each workload at 512 MiB.
+Decreases are limited to one 64 MiB allocation step. Increases are limited to
+256 MiB per action and the existing 512 MiB cumulative increase from startup.
+Both directions use a 60-second per-VM cooldown, 128 MiB hysteresis, current
+allocation/max readback, and the 4096 MiB host reserve. These defaults may only
+be tightened through CLI options.
 
-| Option | Notes |
-|---|---|
-| **Your own Linux laptop/desktop** (Ubuntu 22.04/24.04 recommended) | Easiest for a demo. Needs CPU virtualization support (Intel VT-x / AMD-V) enabled in BIOS. |
-| **A bare-metal cloud instance** (e.g. AWS `.metal` instance, GCP with nested virt enabled, Azure `Dv3`/`Ev3` with nested virt) | Needed if your laptop doesn't support virtualization or you're on Apple Silicon / Windows without WSL2 KVM passthrough. |
-| **A physical lab machine** at your institution | If PES gives you lab access with root, this is often simplest for a fixed demo setup. |
+The controller serializes live actuation through a host lock and reserves
+already-requested per-VM increases against the host reserve, so its own
+multi-VM increase decisions cannot race or collectively consume the reserve.
+During a controlled non-idle workload, the experiment runner writes per-VM
+phase markers; the controller permits safety-checked forecast increases while
+blocking decreases until the workload exits.
+Before hysteresis or reclamation, it also compares forecast memory growth
+(`max(0, predicted - current guest used)`) with validated guest
+`MemAvailable`. A projected reserve shortfall can trigger a 64 MiB-aligned
+increase even when the raw LSTM recommendation is below the current allocation.
+If the current guest reserve is already violated, the action is tagged
+`reactive_guest_reserve`, not proactive. Planned workload capacity is included
+while the experiment is scheduled but excluded while its active process is
+already reflected in guest telemetry. A partial reserve-driven increase is
+bounded by the per-action, domain/configured maximum, and remaining cumulative
+limits; the remaining projected deficit is logged. The legacy
+`--live --increase-only` policy still never decreases memory, and retains its
+forecast- and reserve-driven increase behavior with the same safety checks.
+After a decrease, it checks guest reserve and swap telemetry; unsafe or
+unavailable post-change telemetry stops future decreases and requests a
+verified restoration to the previous allocation.
 
-Do **not** try to do this inside Docker or inside another already-virtualized sandbox without
-nested virtualization explicitly enabled — `/dev/kvm` won't exist and none of this will work.
+Actuation success requires the existing Libvirt/Virtio Balloon actuator to
+wait for allocation convergence and an independent controller readback. A
+failed or recovered action is never reported as a successful requested
+change. Ctrl+C does not restore the startup allocation unless a safety
+recovery is required; the final allocation is logged as `shutdown_allocation`.
 
-Check virtualization support before anything else:
+## Local setup
+
+Run commands from the repository root on the Ubuntu KVM/libvirt host. The
+Python environment must already have the packages in
+[`requirements.txt`](./requirements.txt); libvirt bindings and access to
+`qemu:///system` are also required.
 
 ```bash
-egrep -c '(vmx|svm)' /proc/cpuinfo   # >0 means your CPU supports it
-kvm-ok                               # after installing cpu-checker (see below)
+cd ~/AI-Based-Proactive-Memory-Optimization-in-Cloud-Virtual-Machines
+source .venv/bin/activate
 ```
 
----
-
-## 2. Host setup (run once)
+Check whether `testvm1` is running:
 
 ```bash
-# Ubuntu/Debian
-sudo apt update
-sudo apt install -y qemu-kvm libvirt-daemon-system libvirt-clients bridge-utils \
-    virtinst virt-manager cpu-checker python3-pip python3-venv stress-ng
-
-# Add yourself to the libvirt/kvm groups so you don't need sudo for every command
-sudo usermod -aG libvirt,kvm $USER
-newgrp libvirt   # or log out and back in
-
-# Verify
-kvm-ok
-sudo systemctl enable --now libvirtd
-virsh list --all
+virsh -c qemu:///system list --all
 ```
 
----
-
-## 3. Create the guest VM
+If it is shut off and you intend to start it, run:
 
 ```bash
-# Download a small cloud image (Ubuntu Server minimal) to test with
-wget https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img \
-    -O /var/lib/libvirt/images/testvm.qcow2
-
-sudo qemu-img resize /var/lib/libvirt/images/testvm.qcow2 10G
-
-# Create the VM — note --memballoon virtio, this is the critical flag
-sudo virt-install \
-  --name testvm \
-  --ram 2048 \
-  --vcpus 2 \
-  --disk path=/var/lib/libvirt/images/testvm.qcow2,format=qcow2 \
-  --os-variant ubuntu22.04 \
-  --network network=default \
-  --graphics none \
-  --import \
-  --memballoon model=virtio
+virsh -c qemu:///system start testvm1
 ```
 
-Confirm the balloon device exists:
+The controller does not start or stop VMs. Confirm that the guest agent is
+responsive and inspect the current allocation and guest memory statistics:
 
 ```bash
-virsh dumpxml testvm | grep -A2 memballoon
-# <memballoon model='virtio'>
+virsh -c qemu:///system qemu-agent-command testvm1 '{"execute":"guest-ping"}'
+virsh -c qemu:///system dominfo testvm1
+virsh -c qemu:///system dommemstat testvm1
 ```
 
----
+## Demonstration
 
-## 4. Guest-side setup (inside the VM)
+### 1. Dry-run monitoring
 
-SSH into the VM (or use `virsh console testvm`), then:
+This reads live guest telemetry and emits predictions and allocation
+recommendations. It never calls the actuator and cannot change VM memory:
 
 ```bash
-sudo apt update
-sudo apt install -y qemu-guest-agent
-sudo systemctl enable --now qemu-guest-agent
+phase3_system/venv/bin/python -m phase3_system.proactive_lstm_orchestrator --all-vms --log-file results/phase3/controller-dry-run.jsonl
 ```
 
-Without the guest agent, `virDomainMemoryStats` gives you host-side ballooning stats only —
-you lose `unused`, `available`, and `usable`, which matter a lot for your feature vector.
+Wait until the six-sample history is full. Review `prediction` and `decision`
+records. The safe proposed target uses the same prediction, reserve, hysteresis,
+and per-action limits as live mode. `--log-file` appends structured JSONL events
+while preserving console output.
 
-Verify from the **host**:
+To collect a bounded live memory-ramp workload while the dry-run controller
+observes it, use a second terminal:
 
 ```bash
-virsh qemu-agent-command testvm '{"execute":"guest-ping"}'
-# should return {"return":{}}
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile memory_ramp --duration 60 --memory-mib 256 --interval 5 --baseline-seconds 30 --recovery-seconds 30 --output /tmp/testvm1-dry-run.csv
 ```
 
----
+This command launches a guest workload only after checking host and guest
+memory reserves. It does not change the VM's libvirt memory allocation. The
+workload generator allows at most 512 MiB per VM, requires at least 2 GiB host
+`MemAvailable` and 1 GiB guest `MemAvailable` after the request, and stops the
+guest process on completion or interruption. Choose 512 MiB only if those
+guards permit it; no workload size guarantees that the LSTM will recommend an
+increase.
 
-## 5. Python environment (on the host)
+### 2. Bidirectional live monitoring
+
+After confirming the VM state, guest agent, host headroom, and dry-run log,
+start the explicit bidirectional controller:
 
 ```bash
-cd phase3_system
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+phase3_system/venv/bin/python -m phase3_system.proactive_lstm_orchestrator --live --all-vms --log-file results/phase3/controller-live.jsonl
 ```
 
----
+This can increase or decrease VM allocations, but only through the checks
+listed above. Press Ctrl+C once to stop. It does not reset a VM to its startup
+allocation on shutdown.
 
-## 6. Drop in your Phase 2 model
+### 3. Compatibility live increase-only monitoring
 
-Copy your trained Voting Classifier (saved with `joblib.dump`) into this folder as:
-
-```
-phase3_system/models/ensemble_model.pkl
-```
-
-If you haven't saved it yet, in your training notebook:
-
-```python
-import joblib
-joblib.dump(voting_clf, "ensemble_model.pkl")
-```
-
-Also save the scaler/encoder if you used one — `model_wrapper.py` expects
-`models/scaler.pkl` too (skip this if you didn't scale features; see comments in that file).
-
----
-
-## 7. File overview
-
-| File | Role |
-|---|---|
-| `config.py` | All tunable constants — thresholds, memory limits, poll interval |
-| `collector.py` | Polls libvirt for live memory stats from the guest |
-| `features.py` | Turns raw stats history into the feature vector your model expects |
-| `model_wrapper.py` | Loads the pickled ensemble, runs inference |
-| `decision_engine.py` | Turns a prediction into an action, applies safety guardrails |
-| `actuator.py` | Calls `setMemory()` on the domain (the actual balloon resize) |
-| `feedback_logger.py` | Logs every action + outcome to CSV, for Phase 4 analysis / retraining |
-| `orchestrator.py` | Main loop — wires everything together, run this to start the system |
-| `benchmark.py` | Runs the reactive-vs-proactive comparison using `stress-ng` |
-
----
-
-## 8. Running it
-
-**Dry run first** (no actual memory changes, just logs what it *would* do):
+Use this mode when decreases are not approved for a particular demonstration:
 
 ```bash
-python3 orchestrator.py --domain testvm --dry-run
+phase3_system/venv/bin/python -m phase3_system.proactive_lstm_orchestrator --live --increase-only --all-vms --log-file results/phase3/controller-increase-only.jsonl
 ```
 
-**Live run:**
+This mode never lowers memory. It still uses the same host, guest, workload,
+cooldown, action-size, and verification protections.
+
+For a bounded single-VM proactive memory-ramp experiment, start the controller
+in one terminal and the workload runner in another. These commands can change
+the allocation only through the live controller's guardrails; they do not
+force or guarantee an increase. Review the current host/guest reserves and dry
+run before executing:
 
 ```bash
-python3 orchestrator.py --domain testvm
+phase3_system/venv/bin/python -m phase3_system.proactive_lstm_orchestrator --live --increase-only --vm testvm1 --log-file results/phase3/controller-testvm1-proactive-ramp.jsonl
 ```
-
-**Generate memory pressure in another terminal** (SSH into the VM or `virsh console`):
 
 ```bash
-stress-ng --vm 2 --vm-bytes 80% --timeout 120s
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile memory_ramp --duration 180 --memory-mib 256 --interval 5 --baseline-seconds 30 --recovery-seconds 60 --output /tmp/testvm1-proactive-ramp.csv
 ```
 
-Watch `orchestrator.py`'s output — you should see stats being polled, predictions being made,
-and (if triggered) `setMemory()` calls with before/after values.
+### Run the five workload profiles
 
-**Run the benchmark** (produces the comparison data for your Phase 4 report):
+Run each command separately from the repository root, and only after the
+runner's reserve checks pass. These exercise the existing workload generator
+and append CSV telemetry; they do not resize VM memory. During each non-idle
+workload the controller suppresses allocation changes for that VM.
 
 ```bash
-python3 benchmark.py --domain testvm --modes none reactive proactive --duration 120
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile idle --duration 60 --memory-mib 256 --interval 5 --baseline-seconds 30 --recovery-seconds 30
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile memory_burst --duration 60 --memory-mib 128 --interval 5 --baseline-seconds 30 --recovery-seconds 30
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile memory_ramp --duration 60 --memory-mib 128 --interval 5 --baseline-seconds 30 --recovery-seconds 30
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile cpu_burst --duration 60 --memory-mib 0 --interval 5 --baseline-seconds 30 --recovery-seconds 30
+phase3_system/venv/bin/python -m phase3_system.run_live_experiment --vm testvm1 --profile mixed --duration 60 --memory-mib 128 --interval 5 --baseline-seconds 30 --recovery-seconds 30
 ```
 
-This writes `benchmark_results.csv` with per-mode latency/swap/recovery-time stats.
+### Launch the dashboard
 
----
+```bash
+phase3_system/venv/bin/python -m streamlit run phase3_system/dashboard/app.py
+```
 
-## 9. Common issues
+The dashboard is read-only. It consumes live Libvirt/QGA telemetry, the
+historical `phase3_system/data/live_telemetry.csv`, and controller JSONL logs
+under `results/phase3`.
 
-| Symptom | Fix |
-|---|---|
-| `libvirt.libvirtError: Failed to connect to the hypervisor` | Run `sudo systemctl status libvirtd`; make sure you're in the `libvirt` group and re-logged in |
-| `memoryStats()` returns empty dict | Guest agent not running/installed inside the VM — see step 4 |
-| `setMemory()` has no visible effect inside guest | Guest kernel doesn't have `virtio_balloon` loaded — check `lsmod \| grep balloon` inside the VM |
-| Model predicts constantly "increase" | Check your feature vector units/scale match training — a mismatched scaler is the #1 cause |
-| `stress-ng: command not found` inside guest | Install it inside the guest too, not just the host, if you want in-guest pressure |
+Check libvirt's current allocation after stopping:
 
----
+```bash
+virsh -c qemu:///system dominfo testvm1
+virsh -c qemu:///system dommemstat testvm1
+```
 
-## 10. What to show in your Phase 3 demo
+## Evidence and test coverage
 
-1. `orchestrator.py` running live, polling stats every few seconds
-2. Trigger `stress-ng` inside the guest → show the model firing a prediction → show
-   `virsh dominfo testvm` memory value changing in real time
-3. `benchmark.py` output comparing no-management vs reactive vs your proactive system
-   (this is your strongest slide — quantifies the "proactive" claim from your abstract)
+Only an `action` record with `mode=live`, `result=success`,
+`actuator_success=True`, `verification=verified`, and `observed_kib` equal to
+`requested_kib` proves that the controller performed and verified a live
+change. A `decision` record, an actuator request without matching readback, or
+a manual allocation is not proof. At shutdown, `shutdown_allocation` records
+the current allocation and confirms that it was retained; it does not imply
+restoration to the startup baseline.
+
+Run the Phase 3 tests with mocked VM operations; they do not resize a real VM
+or launch a guest workload:
+
+```bash
+.venv/bin/python -m unittest discover -s phase3_system/tests -v
+```
